@@ -1,0 +1,26 @@
+# === Secrets ===
+config.json
+.env
+*.env
+
+# === LLM raw output (may contain prompt fragments) ===
+debug/
+
+# === Cached data (regeneratable) ===
+cache/
+
+# === Daily output (high churn, not source ===
+Daily/
+
+# === Individual paper files (regenerated from pipeline) ===
+Papers/
+
+# === OS files ===
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# === Obsidian workspace (personal UI state, not project source) ===
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
