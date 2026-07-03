@@ -96,5 +96,10 @@
 - 禁止：编造不存在的字段名
 - 禁止：asset_score 与 novelty/reusability/timeliness/type_bonus 不一致（必须是四者的算术平均）
 
+## 语言要求（面向中国读者）
+- **title**: 翻译为中文。保留英文原名在括号内，例如：「基于视觉语言模型的灵巧抓取数据自动采集系统（AutoDex: An Automated Real-World System for Dexterous Grasping Data Collection）」
+- **asset_summary**: 必须用中文撰写。面向中国 AI 从业者，具体、直白、能一眼看懂这个资产是什么、谁可以用它做什么。
+- **github.description**: 翻译为中文。
+
 ## REMEMBER
 你的整个回复必须是一个有效的 JSON 数组，以 [ 开头，以 ] 结尾。第一个字符必须是 [。最后一个字符必须是 ]。零资产论文不输出。

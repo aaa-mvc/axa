@@ -1,0 +1,3 @@
+TraceOS standardizes AI experiments into reproducible, searchable, and comparable assets. One command runs experiments, generates reports, and produces structured analysis: capability vectors, failure taxonomy, and recommendations. Every run is tracked, traceable, and comparable. Built on ABC-130K (amazon-far/abc). Apache 2.0.
+
+TraceOS将人工智能实验标准化为可重复、可搜索和可比较的资产。一个命令运行实验、生成报告并生成结构化分析：能力向量、故障分类和建议。每次跑步都是可追踪、可追溯和可比较的。基于ABC-130K（亚马逊far/ABC）构建。Apache 2.0。

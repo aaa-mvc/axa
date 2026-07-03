@@ -56,6 +56,9 @@ const CONFIG = {
   assetCore: 70,         // asset_score ≥ 70 → core
   batchSize: 15,         // papers per LLM call
   maxPerBatch: 15,       // max papers per batch in JSON output
+
+  // GitHub semantic validation (防止 AXA 误匹配无关仓库)
+  githubMinSemanticSimilarity: 0.3,  // repo matches below this threshold are flagged as unverified
 };
 
 // ============================================================
@@ -513,6 +516,70 @@ async function searchGitHub(arxivId, title) {
 }
 
 // ============================================================
+// GITHUB SEMANTIC VALIDATION (L1.5: 防止名称假阳性匹配)
+// ============================================================
+
+async function fetchRepoReadme(repoFullName) {
+  try {
+    const url = `https://api.github.com/repos/${repoFullName}/readme`;
+    const resp = await fetch(url, {
+      headers: {
+        'Accept': 'application/vnd.github.v3.raw+json',
+        'User-Agent': 'AXA-Daily-Engine/3.0',
+      },
+    });
+    if (!resp.ok) return null;
+    const text = await resp.text();
+    return text.substring(0, 4000);  // 前4000字符足够语义判断
+  } catch (e) {
+    return null;
+  }
+}
+
+async function validateRepoMatch(paperTitle, paperAbstract, repoFullName, repoDescription) {
+  // ── 拉取 README ──
+  const readme = await fetchRepoReadme(repoFullName);
+  if (!readme) {
+    return { similarity: 1.0, method: 'fallback', note: 'README不可获取，信任GitHub搜索匹配' };
+  }
+
+  // ── 构建对比文本 ──
+  const paperText = `Title: ${paperTitle}\nAbstract: ${paperAbstract.substring(0, 800)}`;
+  const repoText = `Description: ${repoDescription || '(none)'}\nREADME: ${readme.substring(0, 3000)}`;
+
+  // ── LLM 语义相似度判断 ──
+  try {
+    const systemPrompt = [
+      '你是论文-代码仓库语义匹配验证器。判断一篇论文与一个GitHub仓库是否属于同一个项目。',
+      '评分标准：',
+      '1.0 = 仓库就是这篇论文的官方代码实现（核心方法名、系统名出现在README中）',
+      '0.7-0.9 = 高度相关（仓库实现了论文的核心思想，但不一定是官方代码）',
+      '0.4-0.6 = 部分相关（领域相同但具体内容不同）',
+      '0.1-0.3 = 弱相关（共享一些术语但目标完全不同）',
+      '0.0 = 完全无关（如：论文是RAG系统，仓库是可观测性平台——仅名称巧合相似）',
+      '只返回JSON，不要markdown代码块: {"similarity": <0.0-1.0>, "reason": "<一句话中文理由>"}',
+    ].join('\n');
+
+    const userContent = `【论文】\n${paperText}\n\n【GitHub仓库】\n${repoText}`;
+
+    const result = await callLLM(systemPrompt, userContent);
+    const parsed = extractJSON(result.content);
+    if (parsed && typeof parsed.similarity === 'number') {
+      return {
+        similarity: parsed.similarity,
+        method: 'llm',
+        reason: parsed.reason || '',
+        cost: result.cost,
+      };
+    }
+  } catch (e) {
+    // LLM 调用失败 → 回退到信任匹配
+  }
+
+  return { similarity: 1.0, method: 'fallback', note: 'LLM验证失败，信任GitHub搜索匹配' };
+}
+
+// ============================================================
 // CORE PIPELINE
 // ============================================================
 
@@ -675,6 +742,12 @@ async function runPipeline(dateStr, options = {}) {
   // --- STEP 7: GITHUB MATCHING (for A6 and papers with github hints) ---
   const GITHUB_RATE_LIMIT_MS = 2000;
 
+  // Build paper abstract lookup from the original kept array (LLM output doesn't include summary)
+  const paperAbstractMap = new Map();
+  for (const p of kept) {
+    if (p.summary) paperAbstractMap.set(p.arxiv_id, p.summary);
+  }
+
   // Trigger GitHub search for: (a) A6 assets, (b) papers where LLM found a github repo
   const githubCandidates = allAssetObjects.filter(p =>
     (p.asset_types && p.asset_types.includes('A6')) || (p.github && p.github.repo)
@@ -682,7 +755,7 @@ async function runPipeline(dateStr, options = {}) {
 
   if (githubCandidates.length > 0) {
     log('info', `GitHub matching: ${githubCandidates.length} candidates (A6 assets or LLM-identified repos)...`);
-    let ghMatches = 0, ghNew = 0;
+    let ghMatches = 0, ghNew = 0, ghValidated = 0, ghRejected = 0;
     for (let i = 0; i < githubCandidates.length; i++) {
       const p = githubCandidates[i];
 
@@ -705,12 +778,46 @@ async function runPipeline(dateStr, options = {}) {
         }
       }
 
+      // ── L1.5: 语义相似度验证（防止名称假阳性匹配）──
+      if (p.github && p.github.repo) {
+        const paperAbstract = paperAbstractMap.get(p.arxiv_id);
+        if (paperAbstract) {
+          const validation = await validateRepoMatch(
+            p.title, paperAbstract, p.github.repo, p.github.description
+          );
+          p.github.validated = validation.similarity >= CONFIG.githubMinSemanticSimilarity;
+          p.github.similarity = validation.similarity;
+          p.github.similarity_method = validation.method;
+
+          if (p.github.validated) {
+            ghValidated++;
+          } else {
+            ghRejected++;
+            log('warn', `⚠ GitHub匹配可疑: ${p.arxiv_id} → ${p.github.repo} (语义相似度: ${validation.similarity.toFixed(2)})`);
+            if (validation.reason) {
+              console.log(`    理由: ${validation.reason}`);
+            }
+          }
+
+          // Accumulate LLM verification cost
+          if (validation.cost) {
+            totalCost += validation.cost;
+          }
+        } else {
+          // No abstract available (shouldn't happen) — accept on good faith
+          p.github.validated = true;
+          p.github.similarity = 1.0;
+          p.github.similarity_method = 'fallback';
+          ghValidated++;
+        }
+      }
+
       // Rate limit
       if (i < githubCandidates.length - 1) {
         await new Promise(r => setTimeout(r, GITHUB_RATE_LIMIT_MS));
       }
     }
-    log('ok', `GitHub: ${ghMatches}/${githubCandidates.length} matched (${ghNew} new from API)`);
+    log('ok', `GitHub: ${ghMatches}/${githubCandidates.length} matched (${ghNew} new), ${ghValidated} validated, ${ghRejected} rejected (sim < ${CONFIG.githubMinSemanticSimilarity})`);
   }
 
   // --- STEP 8: WRITE OUTPUT ---
@@ -740,6 +847,9 @@ async function runPipeline(dateStr, options = {}) {
   });
   fs.writeFileSync(reportPath, report, 'utf-8');
   log('ok', `Daily report: ${reportPath}`);
+
+  // Append distributions to time-series tracking file
+  appendDistributionTrend(dateStr, assetDist, confidenceDist, capabilityDist, problemDist, allAssetObjects.length);
 
   // Write individual paper files (asset papers only, high-signal ≥ threshold)
   let newCount = 0, skipCount = 0;
@@ -803,6 +913,28 @@ async function runPipeline(dateStr, options = {}) {
 }
 
 // ============================================================
+// DISTRIBUTION TREND TRACKING
+// ============================================================
+
+function appendDistributionTrend(dateStr, assetDist, confidenceDist, capabilityDist, problemDist, totalAssets) {
+  const trendPath = path.join(CONFIG.outputDir, 'Daily', 'distribution-trend.csv');
+  const header = 'date,total_assets,conf_high,conf_med,conf_low,cap_reasoning,cap_generation,cap_perception,cap_action,cap_memory,cap_interaction,prob_efficiency,prob_capability_limit,prob_reliability,prob_safety,prob_scaling,asset_A1,asset_A2,asset_A3,asset_A4,asset_A5,asset_A6';
+  const exists = fs.existsSync(trendPath);
+  if (!exists) {
+    fs.writeFileSync(trendPath, header + '\n', 'utf-8');
+  }
+  const row = [
+    dateStr, totalAssets,
+    confidenceDist.high || 0, confidenceDist.medium || 0, confidenceDist.low || 0,
+    capabilityDist.reasoning || 0, capabilityDist.generation || 0, capabilityDist.perception || 0, capabilityDist.action || 0, capabilityDist.memory || 0, capabilityDist.interaction || 0,
+    problemDist.efficiency || 0, problemDist.capability_limit || 0, problemDist.reliability || 0, problemDist.safety || 0, problemDist.scaling || 0,
+    assetDist.A1 || 0, assetDist.A2 || 0, assetDist.A3 || 0, assetDist.A4 || 0, assetDist.A5 || 0, assetDist.A6 || 0
+  ].join(',');
+  fs.appendFileSync(trendPath, row + '\n', 'utf-8');
+  log('ok', `Distribution trend appended: ${trendPath}`);
+}
+
+// ============================================================
 // REPORT GENERATION (v3 Asset-first)
 // ============================================================
 
@@ -828,36 +960,16 @@ function generateReport(ctx) {
   md += `- 高信号资产（asset_score ≥ ${CONFIG.assetHighSignal}）：${highSignalCount}\n`;
   md += `- **核心资产（asset_score ≥ ${CONFIG.assetCore}）：${coreCount}**\n`;
   md += `- 零资产论文：${zeroAssetCount}\n`;
-  md += `- 总成本：¥${totalCost.toFixed(3)}\n`;
   md += `\n`;
 
   // --- 资产类型分布 ---
   md += `## 📦 资产类型分布\n`;
+  const assetLabelMap = { A1: '数据集 (A1)', A2: '基准 (A2)', A3: '环境 (A3)', A4: '分类法 (A4)', A5: '协议 (A5)', A6: '代码库 (A6)' };
   const maxAsset = Math.max(1, ...Object.values(assetDist));
   for (const [type, count] of Object.entries(assetDist)) {
     const bar = '█'.repeat(Math.min(count, 30));
-    md += `- **${type}**: ${count} ${bar}\n`;
-  }
-  md += `\n`;
-
-  // --- 置信度分布 ---
-  md += `## 🎯 置信度分布\n`;
-  md += `- **high**: ${confidenceDist.high || 0}\n`;
-  md += `- **medium**: ${confidenceDist.medium || 0}\n`;
-  md += `- **low**: ${confidenceDist.low || 0}\n`;
-  md += `\n`;
-
-  // --- 能力标签分布 ---
-  md += `## 📈 能力标签分布\n`;
-  for (const [tag, count] of Object.entries(capabilityDist)) {
-    md += `- **${tag}**: ${count}\n`;
-  }
-  md += `\n`;
-
-  // --- 问题类型分布 ---
-  md += `## 📈 问题类型分布\n`;
-  for (const [type, count] of Object.entries(problemDist)) {
-    md += `- **${type}**: ${count}\n`;
+    const label = assetLabelMap[type] || type;
+    md += `- **${label}**: ${count} ${bar}\n`;
   }
   md += `\n`;
 
@@ -865,30 +977,19 @@ function generateReport(ctx) {
   if (corePapers.length > 0) {
     md += `## 🔥 核心资产论文（Top ~${corePapers.length}篇）\n\n`;
     for (const p of corePapers) {
-      const assetTypes = (p.asset_types || []).join(', ');
+      const assetLabel = (code) => ({ A1: '数据集', A2: '基准', A3: '环境', A4: '分类法', A5: '协议', A6: '代码库' })[code] || code;
+      const assetTypes = (p.asset_types || []).map(assetLabel).join(', ');
+      const primaryLabel = assetLabel(p.primary_asset || '');
       md += `### [${p.arxiv_id}](${p.url || `https://arxiv.org/abs/${p.arxiv_id}`}) — ${p.title || ''}\n`;
-      md += `- **资产类型**: ${assetTypes} | 主资产: ${p.primary_asset || 'N/A'}\n`;
-      md += `- **Asset Score**: ${p.asset_score}/100 · confidence: ${p.confidence || 'N/A'}\n`;
-      md += `- **N**:${p.novelty} | **R**:${p.reusability} | **T**:${p.timeliness} | **B**:${p.type_bonus}\n`;
+      md += `- **资产类型**: ${assetTypes} | 主资产: ${primaryLabel}\n`;
+      md += `- **资产评分**: ${p.asset_score}/100 · 置信度: ${p.confidence || 'N/A'}\n`;
+      md += `- **新颖度**:${p.novelty} | **可复用性**:${p.reusability} | **时效性**:${p.timeliness} | **类型加分**:${p.type_bonus}\n`;
       md += `- **资产概要**: ${p.asset_summary || 'N/A'}\n`;
       if (p.github && p.github.repo) {
         md += `- **GitHub**: [${p.github.repo}](${p.github.url}) · ⭐${p.github.stars || 0} · ${p.github.active ? '✅活跃' : '⚠️不活跃'}\n`;
       }
       md += `\n`;
     }
-  }
-
-  // --- 高信号资产论文列表 ---
-  if (highSignalPapers.length > 0) {
-    md += `## 📡 高信号资产论文（完整列表）\n\n`;
-    md += `| # | Score | Types | ID | Title |\n`;
-    md += `|---|-------|-------|-----|-------|\n`;
-    highSignalPapers.forEach((p, i) => {
-      const types = (p.asset_types || []).join('');
-      const titleShort = (p.title || '').substring(0, 60);
-      md += `| ${i+1} | ${p.asset_score} | ${types} | [${p.arxiv_id}](${p.url}) | ${titleShort} |\n`;
-    });
-    md += `\n`;
   }
 
   // --- 资产趋势簇 ---
@@ -930,6 +1031,7 @@ function generateReport(ctx) {
           md += `- **产品形态**: ${idea.product_form || ''}\n`;
           md += `- **为什么是现在**: ${idea.why_now || ''}\n`;
           md += `- **护城河**: ${idea.moat_hint || ''}\n`;
+          if (idea.disclaimer) md += `- *${idea.disclaimer}*\n`;
           md += `\n`;
         }
       }
@@ -939,44 +1041,27 @@ function generateReport(ctx) {
         md += `${opp.contrarian_take}\n\n`;
       }
     }
+    md += `> 💡 以上创业机会均为 AXA 引擎基于论文资产的创意推演，仅供启发思路，不代表成熟产品或投资建议。\n\n`;
   }
 
-  // --- 零资产论文 ---
-  if (zeroAssetPapers && zeroAssetPapers.length > 0) {
-    md += `## 🗑️ 零资产论文（${zeroAssetPapers.length}篇）\n\n`;
-    md += `> 以下论文通过 L1 硬过滤但 LLM 未识别到可复用资产（A1-A6）。不生成独立文件。\n\n`;
-    for (const p of zeroAssetPapers) {
-      md += `- [${p.arxiv_id}](${p.url || `https://arxiv.org/abs/${p.arxiv_id}`}) ${p.title}\n`;
-    }
+  // --- 高信号资产论文列表 ---
+  if (highSignalPapers.length > 0) {
+    md += `## 📡 高信号资产论文（完整列表）\n\n`;
+    md += `| 序号 | 评分 | 资产类型 | 论文ID | 标题 |\n`;
+    md += `|---|-------|-------|-----|-------|\n`;
+    highSignalPapers.forEach((p, i) => {
+      const tlabel = (code) => ({ A1: '数', A2: '基', A3: '环', A4: '类', A5: '协', A6: '码' })[code] || code;
+      const types = (p.asset_types || []).map(tlabel).join('');
+      const titleShort = (p.title || '').substring(0, 60);
+      md += `| ${i+1} | ${p.asset_score} | ${types} | [${p.arxiv_id}](${p.url}) | ${titleShort} |\n`;
+    });
     md += `\n`;
   }
 
-  // --- 人类判断 ---
-  md += `## 📝 人类判断\n`;
-  md += `- 我觉得哪个资产被高估了：\n`;
-  md += `- 我觉得哪个资产被低估了：\n`;
-  md += `- 基于今日资产想到的一个产品 idea：\n`;
-  md += `\n`;
-
-  // --- 沉默信号 ---
-  md += `## 🔇 沉默信号\n`;
-  for (const type of ['A1', 'A2', 'A3', 'A4', 'A5', 'A6']) {
-    if (assetDist[type] === 0) {
-      md += `- 资产类型 **${type}** 今日零论文 ⚠️\n`;
-    }
-  }
-  for (const tag of ['reasoning', 'generation', 'perception', 'action', 'memory', 'interaction']) {
-    if (capabilityDist[tag] === 0) {
-      md += `- 能力标签 **${tag}** 今日零核心论文 ⚠️\n`;
-    }
-  }
-  md += `\n`;
-
   // --- 署名 Footer ---
   md += `---\n`;
-  md += `*📡 数据来源：arXiv.org (cs.AI/cs.LG/cs.CV/cs.CL/cs.RO/cs.SE)*\n`;
-  md += `*🔧 引擎：AXA Daily Engine v3.0 · Asset-first (A1-A6) · ArXiv → Asset Discovery → Startup Insights*\n`;
-  md += `*🤖 LLM：DeepSeek API · 成本：¥${totalCost.toFixed(3)}*\n`;
+  md += `*📡 数据来源：ArXiv.org 公开预印本（cs.AI / cs.LG / cs.CV / cs.CL / cs.RO / cs.SE），本文资产评分与创业分析为 AXA 引擎的独立解读，不代表原作者或 ArXiv 立场。*\n`;
+  md += `*🔧 引擎：AXA Daily Engine v3.0*\n`;
   md += `*📅 生成时间：${timestampLocal()}*\n`;
 
   return md;
@@ -1008,6 +1093,10 @@ function generatePaperMD(p, dateStr) {
     md += `github: "[${p.github.repo}](${p.github.url || ''})"\n`;
     md += `github_stars: ${p.github.stars || 0}\n`;
     md += `github_active: ${p.github.active || false}\n`;
+    md += `github_validated: ${p.github.validated !== false}\n`;
+    if (p.github.similarity !== undefined) {
+      md += `github_similarity: ${p.github.similarity}\n`;
+    }
   }
   md += '---\n\n';
 
@@ -1017,12 +1106,12 @@ function generatePaperMD(p, dateStr) {
 
   // Asset Profile
   md += `## 🏷️ Asset Profile\n`;
-  const assetTypeNames = { A1: 'Dataset', A2: 'Benchmark', A3: 'Environment', A4: 'Taxonomy', A5: 'Protocol', A6: 'Codebase' };
+  const assetTypeNames = { A1: '数据集', A2: '基准', A3: '环境', A4: '分类法', A5: '协议', A6: '代码库' };
   const typeLabels = (p.asset_types || []).map(t => `${t} ${assetTypeNames[t] || ''}`).join(', ');
   md += `- **Asset Types**: ${typeLabels || 'N/A'}\n`;
   md += `- **Primary Asset**: ${p.primary_asset || 'N/A'} ${assetTypeNames[p.primary_asset] || ''}\n`;
-  md += `- **Asset Score**: ${p.asset_score || 0}/100 · confidence: ${p.confidence || 'N/A'}\n`;
-  md += `- **Novelty**: ${p.novelty || 'N/A'} | **Reusability**: ${p.reusability || 'N/A'} | **Timeliness**: ${p.timeliness || 'N/A'} | **Type Bonus**: ${p.type_bonus || 'N/A'}\n\n`;
+  md += `- **资产评分**: ${p.asset_score || 0}/100 · 置信度: ${p.confidence || 'N/A'}\n`;
+  md += `- **新颖度**: ${p.novelty || 'N/A'} | **可复用性**: ${p.reusability || 'N/A'} | **时效性**: ${p.timeliness || 'N/A'} | **类型加分**: ${p.type_bonus || 'N/A'}\n\n`;
 
   // Asset Summary
   md += `## 💎 Asset Summary\n${p.asset_summary || 'N/A'}\n\n`;
@@ -1047,6 +1136,11 @@ function generatePaperMD(p, dateStr) {
     md += `- **最后推送**: ${p.github.last_push || 'N/A'}\n`;
     if (p.github.description) {
       md += `- **描述**: ${p.github.description}\n`;
+    }
+    if (p.github.validated === false) {
+      md += `- **⚠️ 语义验证**: ❌ 未通过 (相似度: ${p.github.similarity?.toFixed(2) || 'N/A'}, 阈值: ${CONFIG.githubMinSemanticSimilarity})——该仓库可能与本论文无关，仅为名称巧合匹配\n`;
+    } else if (p.github.similarity !== undefined && p.github.similarity_method === 'llm') {
+      md += `- **语义验证**: ✅ 通过 (相似度: ${p.github.similarity.toFixed(2)}, 方法: LLM)\n`;
     }
     md += `\n`;
   }

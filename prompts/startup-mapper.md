@@ -12,6 +12,10 @@
 - 如果论文产出了数据集但没有 benchmark → 做 benchmark 的机会
 - 如果多个 benchmark 存在但没有互操作协议 → 做标准化协议的机会
 
+## 命名要求
+- **idea_name**: 使用中文命名（3-6 个字），简洁有力，让中国读者一眼看懂这个产品是做什么的。不要起英文名。
+- 每个 startup 机会末尾附带一个 `disclaimer` 字段：`"disclaimer": "💡 以上为 AXA 引擎基于论文资产的创意推演，仅供启发思路，不代表成熟产品或投资建议。"`
+
 ## 输出格式
 返回一个 JSON 对象（FIELD NAMES NON-NEGOTIABLE）：
 
